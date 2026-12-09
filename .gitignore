@@ -8,6 +8,10 @@ batch_state_*.json
 _parts/
 tests/__pycache__/
 
+# Rust
+rs/target/
+rs/Cargo.lock
+
 # 打包产物不进版本库（D: 上会保留文件，只是不被 git 跟踪）
 *.exe
 轰炸-目录版/

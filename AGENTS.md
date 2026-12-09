@@ -1,47 +1,68 @@
 # 轰炸 —— 项目指令
 
 Windows 单文件键盘自动发送器。给本人设备上的自动化研究、以及经对方同意的通信测试用。
-源码只有一个文件 `轰炸.py`（纯 ctypes，零第三方依赖）；`build.ps1` 打 PyInstaller 单文件 exe。
+
+现在有**两个实现**，行为必须保持一致：
+
+| 实现 | 入口 | 产物 | 状态 |
+|---|---|---|---|
+| Rust（主） | `rs/src/`（crate `bomb`） | `轰炸-rs.exe`，1.47 MB，无运行时 | v3.0，逻辑层已与 Python 版对齐 |
+| Python（参考实现） | `轰炸.py`（单文件，纯 ctypes） | `轰炸.exe` / `轰炸-cli.exe` | v2.3，功能最全（含 tkinter 面板） |
+
+**改任何一侧的行为，都要同步另一侧，并让 `tools/golden.py` 保持 25/25。**
 
 ## 命令
 
 ```powershell
-python 轰炸.py --self-test                    # 不碰键鼠的自检，改完必跑
-python -m unittest discover -s tests -v       # 单元测试
-.\build.ps1 -Target both                      # 打包 轰炸.exe + 轰炸-cli.exe
-python 轰炸.py -c "x" -n 3 --dry-run --preview 3   # 干跑，确认渲染结果
+# Rust
+.\build-rs.ps1                                # cargo build --release -j 4，复制到项目根，跑自检
+cd rs; cargo test -j 4                        # 25 个单元测试
+cd rs; cargo build --release -j 4
+
+# Python
+python 轰炸.py --self-test                    # 32 项，不碰键鼠
+python -m unittest discover -s tests -v       # 174 个用例
+.\build.ps1 -Target both                      # 打 轰炸.exe + 轰炸-cli.exe
+
+# 两个实现的等价性（最重要的一条检查）
+python tools/golden.py                        # 25 组参数逐字节比对 --dry-run 输出
 ```
 
 跑真实发送前先 `--dry-run --preview` 看渲染出来的到底是什么。
 
 ## 不明显的约束
 
-- **不要引入第三方依赖到主路径**。Windows 上全部走 ctypes；`pyautogui`/`pyperclip` 只存在于
-  非 Windows 分支，`uiautomation`/`pywinauto`/OCR 一律不进主路径（会把 9 MB 变成 50–244 MB，
-  且微信 4.0.6+ 已关闭 UIA 导出，读不到会话名）。
-- **单文件**。`轰炸.py` 是唯一源文件，不要拆成包；用户要的是"拷一个文件就能跑"。
+- **Rust 侧不引 `windows` crate**。`w32/ffi.rs` 里手写 20 来个 `extern "system"`
+  声明，与 Python 版 ctypes 一一对应。crate 版本间签名漂移大，而这里用不到它的封装。
 - **`GetConsoleWindow` 在 kernel32，不在 user32**。挂错 DLL 会 `AttributeError`（踩过）。
 - **`OpenClipboard` 必须传真实 HWND**。传 NULL 后 `EmptyClipboard` 会把 owner 置空，
-  按文档接下来的 `SetClipboardData` 直接失败（老版本的真 bug，已修）。
+  按文档接下来的 `SetClipboardData` 直接失败（Python 版踩过，两侧都已修）。
 - **`SendInput` 被 UIPI 挡下时不报错、返回值也正常**，只是什么都没发生。
-  所以要么比对完整性级别（已有 `integrity_level`），要么别声称"发送成功"。
-- **给 ctypes 函数设 `argtypes`**。不设会把 64 位指针截成 32 位，`_token_integrity`
-  曾经因此静默返回 0（已修）。
+  两侧都有完整性级别预检（`integrity_level` / `self_integrity`）。
+- **给 ctypes 函数设 `argtypes`**（仅 Python 侧）。不设会把 64 位指针截成 32 位，
+  `_token_integrity` 曾经因此静默返回 0。
 - **微信 4.x 主窗口标题只有「微信」，不含会话名**。标题校验只在独立聊天窗
-  （类名 `mmui::ChatSingleWindow`）上成立。`is_main_window()` 负责识别这种盲发场景。
-- **粘贴前要清空输入框**（`Ctrl+A` + `Delete` 两遍）。不清的话，上一轮残留或用户草稿
-  会被拼进新内容一起发出去。
-- 改 `Config` 字段时同步看 `_TRANSIENT_FIELDS`：只对本次运行有意义的字段不能写回配置。
-- 配置值的类型转换走 `_coerce_like`，不要用 `type(old)(value)`：
-  后者会把配置里的 `"false"` 变成 `True`。
+  （类名 `mmui::ChatSingleWindow`）上成立；`is_main_window()` 负责识别盲发场景。
+- **粘贴前要清空输入框**（`Ctrl+A` + `Delete` 两遍），否则上一轮残留或用户草稿会被拼进来。
+- **相对路径解析基准**：两种实现都相对**程序所在目录**解析 `--pool` / `--batch`。
+  `轰炸-rs.exe` 必须和 `轰炸.py` 放在同一目录，否则这两个参数找不到文件（黄金对照
+  就是靠 `build-rs.ps1` 把产物复制到项目根才对齐的）。
+- **配置值类型**（Python 侧）走 `_coerce_like`，不要用 `type(old)(value)`：
+  后者会把配置里的 `"false"` 变成 `True`。Rust 侧由 serde 强类型保证。
+- **`expand_weights` 全 0 返回空列表**，`build_messages` 必须提前返回：
+  否则 `blocks[i % len(blocks)]` 会 ZeroDivisionError（Python 版曾经如此）。
+- **Python 侧的 `log.warning` 只写日志文件**，加 `-v` 才打到 stderr。Rust 版同此行为，
+  否则黄金对照会因多一行 stderr 而失败。
 
-## 人类裁决（2026-12-09）
+## 人类裁决
 
-- 默认节奏改为 **间隔 3.0 秒 / 抖动 1.0 秒**，低于 2.5 秒时警告。依据见 `docs/风控调研.md`：
-  公开资料里 1 秒级恒定间隔 + 完全相同的文本是风险最高的一档，找不到任何支持其安全的证据。
-- **速率护栏默认开启**（60/时、200/24时、30/时/会话，滚动窗口）。触线自停，不等平台动手。
-  要关是 `--no-limits`。
-- 双击 exe 默认开图形面板，控制台问答降级为 `--cli`。
+- **2026-12-09：核心改用 Rust**（`~/.dsh/AGENTS.md` 的编程语言一节）。
+  范围：注入层、窗口识别、配置、模板、护栏、发送核心、批量、CLI。
+  GUI 留作第二步，当前仍只有 Python 版有 tkinter 面板。
+  验收方式已定：173→174 个 Python 断言 + 25 组黄金对照逐字节比对。
+- **2026-12-09：默认节奏 3.0 秒 ±1.0**，低于 2.5 秒时警告。依据见 `docs/风控调研.md`。
+  **速率护栏默认开启**（60/时、200/24时、30/时/会话，滚动窗口），要关是 `--no-limits`。
+- 双击 exe 默认开图形面板（仅 Python 版），控制台问答降级为 `--cli`。
 
 ## 按需阅读
 

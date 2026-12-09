@@ -175,6 +175,12 @@ class BuildMessagesTests(unittest.TestCase):
         cfg = bomb.Config(content="{{chat}}", count=1)
         self.assertEqual(self.make(cfg=cfg, chat_name="张三"), ["{chat}"])
 
+    def test_all_zero_weights_yields_no_messages(self):
+        # 回归：权重全 0 时 expand_weights 返回空列表，
+        # build_messages 曾经在 blocks[i % len(blocks)] 处 ZeroDivisionError。
+        cfg = bomb.Config(content="a\n---\nb", weights="0,0", count=3)
+        self.assertEqual(self.make(cfg=cfg), [])
+
 
 if __name__ == "__main__":
     unittest.main()

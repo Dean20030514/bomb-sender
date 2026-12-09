@@ -1918,6 +1918,10 @@ def build_messages(
     if not blocks or not any(b.strip() for b in blocks):
         return []
     blocks = expand_weights(blocks, cfg.weights)
+    if not blocks:
+        # 权重全 0 时 expand_weights 返回空；这里必须提前返回，
+        # 否则下面 blocks[i % len(blocks)] 会 ZeroDivisionError。
+        return []
 
     pool_sets = pools if pools is not None else load_pools(cfg.pool)
     base_seed = cfg.seed if seed is None else seed
