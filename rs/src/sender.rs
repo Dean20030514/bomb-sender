@@ -1,15 +1,18 @@
 //! 发送核心：窗口校验 → 清空输入框 → 粘贴 → 等待提交 → 发送键。
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::Config;
 use crate::logx;
-use crate::rate::RateGovernor;
+use crate::platform::{Platform, RealPlatform};
+use crate::rate::{RateGovernor, Verdict};
 use crate::timewin::{fmt_duration, paste_commit_delay};
 use crate::w32::{self, AbortWatcher, Snapshot};
 
 pub struct Sender<'a> {
+    plat: Box<dyn Platform>,
     cfg: &'a Config,
     messages: Vec<String>,
     watcher: &'a mut AbortWatcher,
@@ -28,6 +31,11 @@ pub struct Sender<'a> {
     chord: Vec<String>,
     clip_snap: Option<Snapshot>,
     main_warned: bool,
+    focus_warned: bool,
+    /// 面板用：每轮把 (已处理, 总数, 失败数) 推给 UI。命令行下为 None。
+    on_progress: Option<Arc<dyn Fn(usize, usize, usize) + Send + Sync>>,
+    /// 面板用：把一句提示推进日志框（工作线程里调用，只能 PostMessage）。
+    on_note: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl<'a> Sender<'a> {
@@ -38,7 +46,27 @@ impl<'a> Sender<'a> {
         chat_key: String,
         governor: &'a mut RateGovernor,
     ) -> Self {
+        Self::with_platform(
+            Box::new(RealPlatform),
+            cfg,
+            messages,
+            watcher,
+            chat_key,
+            governor,
+        )
+    }
+
+    /// 测试入口：注入假平台，其余逻辑与真实运行完全一致。
+    pub fn with_platform(
+        plat: Box<dyn Platform>,
+        cfg: &'a Config,
+        messages: Vec<String>,
+        watcher: &'a mut AbortWatcher,
+        chat_key: String,
+        governor: &'a mut RateGovernor,
+    ) -> Self {
         Self {
+            plat,
             cfg,
             messages,
             watcher,
@@ -57,11 +85,27 @@ impl<'a> Sender<'a> {
             chord: w32::parse_chord(&cfg.press_key),
             clip_snap: None,
             main_warned: false,
+            focus_warned: false,
+            on_progress: None,
+            on_note: None,
         }
+    }
+
+    /// 面板用：注册进度回调（在工作线程里被调用，不能直接摸控件）。
+    pub fn set_progress_hook(
+        &mut self,
+        hook: Arc<dyn Fn(usize, usize, usize) + Send + Sync>,
+    ) {
+        self.on_progress = Some(hook);
     }
 
     pub fn stop_reason(&self) -> Option<String> {
         self.watcher.reason().map(|s| s.to_string())
+    }
+
+    /// 面板用：注册提示回调（工作线程里被调用）。
+    pub fn set_note_hook(&mut self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.on_note = Some(hook);
     }
 
     pub fn set_quiet(&mut self, q: bool) {
@@ -69,6 +113,9 @@ impl<'a> Sender<'a> {
     }
 
     fn say(&self, text: &str) {
+        if let Some(hook) = self.on_note.as_ref() {
+            hook(text);
+        }
         if !self.quiet {
             println!("{text}");
         }
@@ -76,8 +123,8 @@ impl<'a> Sender<'a> {
 
     // ---------- 窗口校验 ----------
     fn check_windows(&mut self) -> Result<(), String> {
-        let (title, pid) = w32::get_foreground_window();
-        let class = w32::window_class();
+        let (title, pid) = self.plat.foreground();
+        let class = self.plat.window_class();
 
         if self.cfg.lock_window && self.window_pid != 0 && pid != 0 && pid != self.window_pid {
             return Err(format!(
@@ -87,7 +134,7 @@ impl<'a> Sender<'a> {
         }
 
         if !self.targets.is_empty() {
-            let name = w32::process_name(pid);
+            let name = self.plat.process_name(pid);
             if name.is_empty() || !self.targets.contains(&name) {
                 let mut req: Vec<&String> = self.targets.iter().collect();
                 req.sort();
@@ -100,6 +147,26 @@ impl<'a> Sender<'a> {
 
         if !self.title_deny.is_empty() && w32::title_excluded(&title, &self.title_deny) {
             return Err(format!("前台窗口命中排除规则：{title:?}"));
+        }
+
+        // 键盘投给"焦点窗口"，不是"前台窗口"。焦点跑到别的进程时，内容会打进那个窗口——
+        // 标题校验看不见这种失败，所以单独查一次。
+        let focus_pid = self.plat.focus_owner_pid();
+        if focus_pid != 0 && pid != 0 && focus_pid != pid {
+            let who = self.plat.process_name(focus_pid);
+            let msg = format!(
+                "焦点不在前台窗口里：前台 pid {pid}，键盘实际投给 pid {focus_pid}（{}）。\
+                 这样发下去内容会打进别的程序。点一下目标聊天窗口的输入框再试。",
+                if who.is_empty() { "?" } else { &who }
+            );
+            // 配了白名单就是在声称"确定是目标"，这时焦点不对就不发；没配白名单只提示。
+            if self.cfg.strict_window || !self.targets.is_empty() {
+                return Err(msg);
+            }
+            if !self.focus_warned {
+                self.focus_warned = true;
+                self.say(&format!("  ! {msg}"));
+            }
         }
 
         if !self.title_need.is_empty() && !w32::title_matches(&title, &self.title_need) {
@@ -127,9 +194,9 @@ impl<'a> Sender<'a> {
     }
 
     fn check_uipi(&self) -> bool {
-        let (_t, pid) = w32::get_foreground_window();
-        let target = w32::integrity_level(pid);
-        let mine = w32::self_integrity();
+        let (_t, pid) = self.plat.foreground();
+        let target = self.plat.integrity(pid);
+        let mine = self.plat.self_integrity();
         match (target, mine) {
             (Some(t), Some(m)) if t > m => {
                 self.say(
@@ -145,21 +212,30 @@ impl<'a> Sender<'a> {
     // ---------- 内容写入 ----------
     fn set_clipboard(&self, text: &str) -> bool {
         for attempt in 0..3 {
-            if w32::clip::set(text) && w32::clip::get() == text {
+            if self.plat.clipboard_set(text) && self.plat.clipboard_get() == text {
                 return true;
             }
             logx::debug(&format!("剪贴板写入失败(第{}次)", attempt + 1));
-            std::thread::sleep(std::time::Duration::from_millis(120));
+            self.plat.sleep_ms(120);
         }
         false
     }
 
     fn write_content(&self, text: &str) -> Result<(), String> {
         if self.set_clipboard(text) {
-            w32::paste()
+            // 剪贴板管理器可以在写入与粘贴之间把内容换掉，粘出来就是别人的东西。
+            // 序列号 + 回读双保险，两者任一不对就这一条不发。
+            let seq = self.plat.clipboard_seq();
+            if self.plat.clipboard_get() != text {
+                return Err(format!(
+                    "剪贴板在粘贴前被改写（序列号 {seq} → {}），这条不发，免得发错内容",
+                    self.plat.clipboard_seq()
+                ));
+            }
+            self.plat.paste()
         } else {
             logx::warn("剪贴板不可用，回退到直接键入");
-            w32::type_text(text)
+            self.plat.type_text(text)
         }
     }
 
@@ -167,21 +243,34 @@ impl<'a> Sender<'a> {
     fn clear_input(&self) {
         let ctrl_a = w32::parse_chord("ctrl+a");
         for _ in 0..2 {
-            let _ = w32::chord(&ctrl_a);
-            w32::sleep_ms(30);
-            let _ = w32::press("delete");
-            w32::sleep_ms(30);
+            let _ = self.plat.chord(&ctrl_a);
+            self.plat.sleep_ms(30);
+            let _ = self.plat.press("delete");
+            self.plat.sleep_ms(30);
         }
-        w32::release_modifiers();
+        self.plat.release_modifiers();
     }
 
     // ---------- 单条 ----------
-    fn send_one(&mut self, text: &str) -> Result<bool, String> {
+    /// 发一条。返回 `Ok(true)` 已按发送键、`Ok(false)` 等待期间被中止（没按发送键）。
+    /// `pub(crate)` 只给测试注入假平台用。
+    pub(crate) fn send_one(&mut self, text: &str) -> Result<bool, String> {
         self.check_windows()?;
 
         let key = self.chat_key.clone();
-        if let Some(block) = self.governor.check(&key) {
-            return Err(format!("速率护栏：{block}"));
+        // 短窗突发上限触发的是"进冷却"，不是"整轮作废"：等完继续发这一条。
+        // 小时 / 24 小时 / 会话配额才是真停（Verdict::Halt）。
+        loop {
+            match self.governor.verdict(&key) {
+                Verdict::Allow => break,
+                Verdict::Cool { wait, reason } => {
+                    self.say(&format!("  ⏸ {reason}（等完自动继续，按中止键可退出）"));
+                    if !self.plat.sleep_interruptible(wait, self.watcher) {
+                        return Ok(false);
+                    }
+                }
+                Verdict::Halt(block) => return Err(format!("速率护栏：{block}")),
+            }
         }
 
         if self.cfg.clear_input {
@@ -190,13 +279,13 @@ impl<'a> Sender<'a> {
         self.write_content(text)?;
 
         let wait = self.cfg.settle.max(paste_commit_delay(text));
-        if wait > 0.0 && !w32::sleep_interruptible(wait, self.watcher) {
+        if wait > 0.0 && !self.plat.sleep_interruptible(wait, self.watcher) {
             return Ok(false);
         }
         // 粘贴是异步提交的，回车前再确认一次窗口没变
         self.check_windows()?;
-        let result = w32::chord(&self.chord);
-        w32::release_modifiers(); // finally：别让修饰键卡住
+        let result = self.plat.chord(&self.chord);
+        self.plat.release_modifiers(); // finally：别让修饰键卡住
         result?;
         self.governor.record(&key);
         Ok(true)
@@ -217,6 +306,12 @@ impl<'a> Sender<'a> {
     }
 
     fn render_progress(&mut self, done: usize, total: usize) {
+        if let Some(hook) = self.on_progress.as_ref() {
+            hook(done, total, self.failed);
+            if self.quiet {
+                return;
+            }
+        }
         let elapsed = self
             .started
             .map(|s| s.elapsed().as_secs_f64())
@@ -273,7 +368,7 @@ impl<'a> Sender<'a> {
                 self.say("\r  已确认目标窗口 ✓");
                 return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            self.plat.sleep_ms(200);
         }
         if !self.quiet {
             println!();
@@ -306,13 +401,27 @@ impl<'a> Sender<'a> {
     // ---------- 主循环 ----------
     pub fn run(&mut self, await_target: bool, countdown: Option<f64>) -> Result<(), String> {
         let total = self.messages.len();
+        self.watcher.try_grab();
+        if self.quiet {
+            // GUI 自己会显示中止键状态
+        } else if self.watcher.grabbed() {
+            self.say(&format!(
+                "  · 中止键 {} 已注册为全局热键：按下时不会被前台窗口收到。",
+                self.watcher.name
+            ));
+        } else {
+            self.say(&format!(
+                "  · 中止键 {} 走轮询检测：按下时这个键也会传给前台窗口。",
+                self.watcher.name
+            ));
+        }
         self.started = Some(Instant::now());
         self.last_tick = self.started;
         self.snapshot_clipboard();
         self.check_uipi();
 
         if self.cfg.lock_window {
-            let (_t, pid) = w32::get_foreground_window();
+            let (_t, pid) = self.plat.foreground();
             self.window_pid = pid;
             if pid != 0 {
                 logx::info(&format!("锁定前台窗口：pid={pid}"));
@@ -337,7 +446,7 @@ impl<'a> Sender<'a> {
         let wait = countdown.unwrap_or(self.cfg.countdown);
         if wait > 0.0 {
             self.say(&format!("  {wait:.0} 秒后开始，请切到目标窗口…"));
-            if !w32::sleep_interruptible(wait, self.watcher) {
+            if !self.plat.sleep_interruptible(wait, self.watcher) {
                 self.finish();
                 return Ok(());
             }
@@ -352,7 +461,7 @@ impl<'a> Sender<'a> {
                 break;
             }
             let text = self.messages[index].clone();
-            if w32::failsafe() {
+            if self.plat.failsafe() {
                 self.watcher.stop("鼠标移至屏幕左上角（FailSafe）");
                 break;
             }
@@ -366,6 +475,7 @@ impl<'a> Sender<'a> {
                         || msg.contains("前台不是目标进程")
                         || msg.contains("前台窗口标题不匹配")
                         || msg.contains("命中排除规则")
+                        || msg.contains("焦点不在前台窗口里")
                         || msg.contains("速率护栏");
                     if fatal {
                         self.watcher.stop(&msg);
@@ -376,7 +486,7 @@ impl<'a> Sender<'a> {
                             "  ! 退避 {:.0}s 后继续…",
                             self.cfg.backoff_on_fail
                         ));
-                        if !w32::sleep_interruptible(self.cfg.backoff_on_fail, self.watcher) {
+                        if !self.plat.sleep_interruptible(self.cfg.backoff_on_fail, self.watcher) {
                             break;
                         }
                     }
@@ -409,7 +519,7 @@ impl<'a> Sender<'a> {
 
             if index + 1 < total {
                 let delay = self.next_delay();
-                if !w32::sleep_interruptible(delay, self.watcher) {
+                if !self.plat.sleep_interruptible(delay, self.watcher) {
                     break;
                 }
             }
@@ -428,33 +538,39 @@ impl<'a> Sender<'a> {
         self.restore_clipboard();
     }
 
-    pub fn summary(&mut self) {
+    /// 结果摘要，供面板显示；命令行走 `summary()` 打印同一份内容。
+    pub fn summary_lines(&mut self) -> Vec<String> {
         let elapsed = self.started.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
         let planned = self.messages.len();
         let done = self.sent + self.failed;
-        self.say("\n【执行结果】");
-        self.say(&format!("  计划发送：{planned} 条"));
-        self.say(&format!("  成功发送：{} 条", self.sent));
+        let mut out = vec!["【执行结果】".to_string()];
+        out.push(format!("  计划发送：{planned} 条"));
+        out.push(format!("  成功发送：{} 条", self.sent));
         if self.failed > 0 {
-            self.say(&format!("  失败条数：{} 条", self.failed));
+            out.push(format!("  失败条数：{} 条", self.failed));
         }
-        self.say(&format!(
+        out.push(format!(
             "  实际耗时：{:.1}s（{}）",
             elapsed,
             fmt_duration(elapsed)
         ));
         if elapsed > 0.0 && self.sent > 0 {
-            self.say(&format!("  平均速度：{:.2} 条/秒", self.sent as f64 / elapsed));
+            out.push(format!("  平均速度：{:.2} 条/秒", self.sent as f64 / elapsed));
         }
         if done < planned {
             let reason = self.watcher.reason().unwrap_or("未知原因").to_string();
-            self.say(&format!(
-                "  提前结束：剩余 {} 条未发送（{reason}）",
-                planned - done
-            ));
+            out.push(format!("  提前结束：剩余 {} 条未发送（{reason}）", planned - done));
         }
-        let stats = self.governor.stats();
-        self.say(&format!("  {stats}"));
+        out.push(format!("  {}", self.governor.stats()));
+        out
+    }
+
+    pub fn summary(&mut self) {
+        let elapsed = self.started.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let planned = self.messages.len();
+        for line in self.summary_lines() {
+            self.say(&line);
+        }
         logx::info(&format!(
             "完成 计划={planned} 成功={} 失败={} 耗时={:.1}s 结束原因={}",
             self.sent,

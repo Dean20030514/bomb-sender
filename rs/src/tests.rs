@@ -1,4 +1,4 @@
-//! Rust 侧单元测试：把 Python 版 173 个断言里"逻辑层"的那部分搬过来。
+//! 逻辑层单元测试（最早从 Python 版 173 个断言里挑出对应部分，之后持续补充）。
 //!
 //! 不测需要真实键鼠/剪贴板/窗口的路径（那些由 --self-test 与手工验证覆盖）。
 
@@ -389,8 +389,8 @@ fn governor_limits() {
     assert!(g.check("会话A").is_some());
     assert!(g.check("会话B").is_none()); // 其他会话不受影响
 
-    // 0 表示不限
-    let mut g = rate::RateGovernor::new(0, 0, 0);
+    // 0 表示不限（短窗是独立的一档，这里显式关掉，只测三档配额）
+    let mut g = rate::RateGovernor::new(0, 0, 0).without_short_window();
     for _ in 0..100 {
         g.record("a");
     }
@@ -427,11 +427,14 @@ fn config_defaults_and_roundtrip() {
     let mut c2 = cfg.clone();
     c2.dry_run = true;
     c2.preview = 5;
+    c2.per_contact = 3;
     c2.batch = "x.txt".to_string();
     let json = serde_json::to_string(&c2).unwrap();
     assert!(!json.contains("\"dry_run\""));
     assert!(!json.contains("\"preview\""));
-    assert!(!json.contains("\"batch\":"));
+    assert!(!json.contains("\"per_contact\""));
+    // batch 例外：面板上填的列表路径要记住，所以它进配置
+    assert!(json.contains("\"batch\":\"x.txt\""));
     // 缺字段用默认值（旧配置文件兼容）
     let back: config::Config = serde_json::from_str("{\"count\": 7}").unwrap();
     assert_eq!(back.count, 7);
@@ -455,4 +458,288 @@ fn validate_rules() {
     assert!(cfg.validate().is_err());
     let mut cfg = cfg_with("x", 1);
     assert!(cfg.validate().is_ok());
+}
+
+// ---------------- 发送核心：假后端分支 ----------------
+// v3.2 删 Python 版时丢掉的 send_one 分支用例，在这里补回来。不碰真实键鼠。
+
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomOrdering};
+use std::sync::{Arc, Mutex};
+
+use config::Config;
+use platform::Platform;
+use rate::RateGovernor;
+use sender::Sender;
+
+#[derive(Clone)]
+struct Fake(Arc<FakeInner>);
+
+struct FakeInner {
+    title: Mutex<String>,
+    class: Mutex<String>,
+    pid: u32,
+    focus: AtomicU32,
+    proc_name: String,
+    clip: Mutex<String>,
+    seq: AtomicU32,
+    gets: AtomicUsize,
+    /// 第 N 次以后回读到被改写的内容（usize::MAX = 不改写）
+    tamper_after: AtomicUsize,
+    chord_err: Mutex<Option<String>>,
+    chords: Mutex<Vec<String>>,
+    sleeps: Mutex<Vec<f64>>,
+    sleep_count: AtomicUsize,
+    /// 第 N 次可中断等待返回 false（usize::MAX = 不中止）
+    abort_on_sleep: AtomicUsize,
+    pasted: AtomicUsize,
+    typed: Mutex<Vec<String>>,
+    target_integrity: Mutex<Option<u32>>,
+    my_integrity: Mutex<Option<u32>>,
+}
+
+impl Fake {
+    fn new() -> Self {
+        Fake(Arc::new(FakeInner {
+            title: Mutex::new("文件传输助手".into()),
+            class: Mutex::new("mmui::ChatSingleWindow".into()),
+            pid: 4242,
+            focus: AtomicU32::new(4242),
+            proc_name: "weixin.exe".into(),
+            clip: Mutex::new(String::new()),
+            seq: AtomicU32::new(0),
+            gets: AtomicUsize::new(0),
+            tamper_after: AtomicUsize::new(usize::MAX),
+            chord_err: Mutex::new(None),
+            chords: Mutex::new(Vec::new()),
+            sleeps: Mutex::new(Vec::new()),
+            sleep_count: AtomicUsize::new(0),
+            abort_on_sleep: AtomicUsize::new(usize::MAX),
+            pasted: AtomicUsize::new(0),
+            typed: Mutex::new(Vec::new()),
+            target_integrity: Mutex::new(Some(0x2000)),
+            my_integrity: Mutex::new(Some(0x2000)),
+        }))
+    }
+    fn chords(&self) -> Vec<String> {
+        self.0.chords.lock().unwrap().clone()
+    }
+    fn pasted(&self) -> usize {
+        self.0.pasted.load(AtomOrdering::SeqCst)
+    }
+    fn typed(&self) -> Vec<String> {
+        self.0.typed.lock().unwrap().clone()
+    }
+}
+
+impl Platform for Fake {
+    fn foreground(&self) -> (String, u32) {
+        (self.0.title.lock().unwrap().clone(), self.0.pid)
+    }
+    fn window_class(&self) -> String {
+        self.0.class.lock().unwrap().clone()
+    }
+    fn process_name(&self, _pid: u32) -> String {
+        self.0.proc_name.clone()
+    }
+    fn focus_owner_pid(&self) -> u32 {
+        self.0.focus.load(AtomOrdering::SeqCst)
+    }
+    fn integrity(&self, _pid: u32) -> Option<u32> {
+        *self.0.target_integrity.lock().unwrap()
+    }
+    fn self_integrity(&self) -> Option<u32> {
+        *self.0.my_integrity.lock().unwrap()
+    }
+    fn clipboard_set(&self, text: &str) -> bool {
+        *self.0.clip.lock().unwrap() = text.to_string();
+        self.0.seq.fetch_add(1, AtomOrdering::SeqCst);
+        true
+    }
+    fn clipboard_get(&self) -> String {
+        let n = self.0.gets.fetch_add(1, AtomOrdering::SeqCst) + 1;
+        if n > self.0.tamper_after.load(AtomOrdering::SeqCst) {
+            "TAMPERED".into()
+        } else {
+            self.0.clip.lock().unwrap().clone()
+        }
+    }
+    fn clipboard_seq(&self) -> u32 {
+        self.0.seq.load(AtomOrdering::SeqCst)
+    }
+    fn paste(&self) -> Result<(), String> {
+        self.0.pasted.fetch_add(1, AtomOrdering::SeqCst);
+        Ok(())
+    }
+    fn type_text(&self, text: &str) -> Result<(), String> {
+        self.0.typed.lock().unwrap().push(text.to_string());
+        Ok(())
+    }
+    fn chord(&self, keys: &[String]) -> Result<(), String> {
+        self.0.chords.lock().unwrap().push(keys.join("+"));
+        match self.0.chord_err.lock().unwrap().clone() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    fn press(&self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn release_modifiers(&self) {}
+    fn sleep_ms(&self, _ms: u64) {}
+    fn sleep_interruptible(&self, seconds: f64, _watcher: &mut w32::AbortWatcher) -> bool {
+        self.0.sleeps.lock().unwrap().push(seconds);
+        let n = self.0.sleep_count.fetch_add(1, AtomOrdering::SeqCst) + 1;
+        n != self.0.abort_on_sleep.load(AtomOrdering::SeqCst)
+    }
+    fn failsafe(&self) -> bool {
+        false
+    }
+}
+
+fn send_cfg() -> Config {
+    let mut c = Config::default();
+    c.content = "hi".into();
+    c.count = 1;
+    c.delay = 0.0;
+    c.jitter = 0.0;
+    c.settle = 0.0;
+    c.countdown = 0.0;
+    c.clear_input = false;
+    c.restore_clipboard = false;
+    c.press_key = "enter".into();
+    c.target = "wechat".into();
+    c.title_contains = "文件传输助手".into();
+    c.max_per_hour = 0;
+    c.max_per_day = 0;
+    c.max_per_chat_hour = 0;
+    c.short_window = false;
+    c
+}
+
+fn call(cfg: &Config, plat: Fake, gov: Option<&mut RateGovernor>) -> (Result<bool, String>, Vec<String>) {
+    let mut watcher = w32::AbortWatcher::new("f12");
+    let mut local;
+    let governor = match gov {
+        Some(g) => g,
+        None => {
+            local = RateGovernor::new(0, 0, 0);
+            &mut local
+        }
+    };
+    let notes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&notes);
+    let mut s = Sender::with_platform(
+        Box::new(plat),
+        cfg,
+        vec!["hi".into()],
+        &mut watcher,
+        "chat".into(),
+        governor,
+    );
+    s.set_note_hook(Arc::new(move |t: &str| sink.lock().unwrap().push(t.to_string())));
+    let r = s.send_one("hi");
+    (r, notes.lock().unwrap().clone())
+}
+
+#[test]
+fn send_one_happy_path_presses_key_once() {
+    let f = Fake::new();
+    let cfg = send_cfg();
+    let (r, _) = call(&cfg, f.clone(), None);
+    assert_eq!(r, Ok(true));
+    assert_eq!(f.pasted(), 1);
+    assert_eq!(f.chords(), vec!["enter".to_string()]);
+}
+
+#[test]
+fn send_one_title_mismatch_does_not_press() {
+    let f = Fake::new();
+    let mut cfg = send_cfg();
+    cfg.title_contains = "别人".into();
+    let (r, _) = call(&cfg, f.clone(), None);
+    assert!(r.unwrap_err().contains("标题不匹配"));
+    assert!(f.chords().is_empty());
+    assert_eq!(f.pasted(), 0);
+}
+
+#[test]
+fn send_one_focus_elsewhere_blocks_when_targeted() {
+    let f = Fake::new();
+    f.0.focus.store(777, AtomOrdering::SeqCst);
+    let cfg = send_cfg();
+    let (r, _) = call(&cfg, f.clone(), None);
+    assert!(r.unwrap_err().contains("焦点不在前台窗口里"));
+    assert!(f.chords().is_empty());
+}
+
+#[test]
+fn send_one_clipboard_tamper_blocks_this_message() {
+    let f = Fake::new();
+    // 第 1 次回读正常（写入校验），第 2 次被换掉（粘贴前复检）
+    f.0.tamper_after.store(1, AtomOrdering::SeqCst);
+    let cfg = send_cfg();
+    let (r, _) = call(&cfg, f.clone(), None);
+    assert!(r.unwrap_err().contains("剪贴板在粘贴前被改写"));
+    assert!(f.chords().is_empty());
+    assert_eq!(f.pasted(), 0);
+}
+
+#[test]
+fn send_one_abort_during_settle_returns_false() {
+    let f = Fake::new();
+    f.0.abort_on_sleep.store(1, AtomOrdering::SeqCst);
+    let mut cfg = send_cfg();
+    cfg.settle = 0.5;
+    let (r, _) = call(&cfg, f.clone(), None);
+    assert_eq!(r, Ok(false));
+    assert!(f.chords().is_empty());
+    assert_eq!(f.pasted(), 1, "内容已经粘贴，但没按发送键");
+}
+
+#[test]
+fn send_one_quota_halt_stops_before_paste() {
+    let f = Fake::new();
+    let cfg = send_cfg();
+    let mut gov = RateGovernor::new(1, 0, 0);
+    gov.record("chat");
+    let (r, _) = call(&cfg, f.clone(), Some(&mut gov));
+    assert!(r.unwrap_err().contains("速率护栏"));
+    assert_eq!(f.pasted(), 0);
+    assert!(f.chords().is_empty());
+}
+
+#[test]
+fn send_one_key_failure_propagates() {
+    let f = Fake::new();
+    *f.0.chord_err.lock().unwrap() = Some("注入失败".into());
+    let cfg = send_cfg();
+    let (r, _) = call(&cfg, f.clone(), None);
+    assert_eq!(r, Err("注入失败".to_string()));
+    assert_eq!(f.chords(), vec!["enter".to_string()]);
+}
+
+#[test]
+fn run_uipi_warning_does_not_block() {
+    // UIPI 预检在 run() 里做一次，不在 send_one 里；所以这里走完整一轮。
+    let f = Fake::new();
+    *f.0.target_integrity.lock().unwrap() = Some(0x3000);
+    *f.0.my_integrity.lock().unwrap() = Some(0x2000);
+    let cfg = send_cfg();
+    let mut watcher = w32::AbortWatcher::new("f12");
+    let mut gov = RateGovernor::new(0, 0, 0);
+    let notes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&notes);
+    let mut s = Sender::with_platform(
+        Box::new(f.clone()),
+        &cfg,
+        vec!["hi".into()],
+        &mut watcher,
+        "chat".into(),
+        &mut gov,
+    );
+    s.set_note_hook(Arc::new(move |t: &str| sink.lock().unwrap().push(t.to_string())));
+    assert!(s.run(false, Some(0.0)).is_ok());
+    assert_eq!(s.sent, 1);
+    assert!(notes.lock().unwrap().iter().any(|n| n.contains("更高权限")));
+    assert_eq!(f.chords(), vec!["enter".to_string()]);
 }

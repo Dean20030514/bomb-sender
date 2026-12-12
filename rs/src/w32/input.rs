@@ -1,4 +1,4 @@
-//! 按键注入与组合键。对应 Python 版 WinBackend 的按键部分。
+//! 按键注入与组合键。
 
 use std::ffi::c_void;
 

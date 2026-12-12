@@ -1,4 +1,4 @@
-//! 内置自检：不碰键鼠，用来确认 exe 是好的。对应 Python 版 --self-test。
+//! 内置自检：不碰键鼠，用来确认 exe 是好的（`--self-test`）。
 
 use chrono::TimeZone;
 
@@ -147,6 +147,88 @@ pub fn run() -> i32 {
     gov.record("a");
     check_true!("护栏 单会话", gov.check("a").is_some());
     check_true!("护栏 其它会话不受影响", gov.check("b").is_none());
+
+    // 护栏计数跨运行累加（Python 版删除前移植过来的检查）
+    let dir = std::env::temp_dir().join(format!("bomb-selfcheck-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let usage = dir.join("usage.json");
+    let _ = std::fs::remove_file(&usage);
+    {
+        let mut g = crate::rate::RateGovernor::persistent(2, 10, 0, &usage);
+        g.record("x");
+        g.record("x");
+    }
+    let mut g2 = crate::rate::RateGovernor::persistent(2, 10, 0, &usage);
+    check_true!(
+        "护栏 跨运行累加（重开仍记得 2 条）",
+        g2.check("x").is_some()
+    );
+    check_true!(
+        "护栏 文案区分持久化",
+        g2.stats().contains("含历史运行")
+    );
+    check_true!("usage.json 已写出", usage.exists());
+    check_true!(
+        "usage.json 无残留 .tmp",
+        !usage.with_extension("json.tmp").exists()
+    );
+    let _ = std::fs::remove_file(&usage);
+    let _ = std::fs::remove_dir_all(&dir);
+    let mem = crate::rate::RateGovernor::new(2, 10, 0).stats();
+    check_true!("护栏 文案区分内存计数", mem.contains("本次运行"));
+
+    // 短窗模型：120 秒内第 7 次写动作进冷却（30–75 秒），不是终止
+    let p = crate::rate::PROFILE_NATURAL;
+    let mut sw = crate::rate::RateGovernor::new(1000, 1000, 0);
+    for _ in 0..p.max {
+        sw.record("");
+    }
+    let v = sw.verdict("");
+    check_true!(
+        "短窗 第 7 次进冷却",
+        matches!(v, crate::rate::Verdict::Cool { .. })
+    );
+    check_true!(
+        "短窗 冷却时长在档位区间内",
+        matches!(v, crate::rate::Verdict::Cool { wait, .. } if (p.cd_min..=p.cd_max).contains(&wait))
+    );
+    check_true!("短窗 冷却剩余可读", sw.cooldown_remaining() > 0.0);
+    let mut sw_off = crate::rate::RateGovernor::new(1000, 1000, 0).without_short_window();
+    for _ in 0..20 {
+        sw_off.record("");
+    }
+    check_true!(
+        "短窗 可关闭",
+        matches!(sw_off.verdict(""), crate::rate::Verdict::Allow)
+    );
+
+    // 冷却要跨运行记得住：写盘里必须有 cooldown_until
+    let dir2 = std::env::temp_dir().join(format!("bomb-selfcheck-sw-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir2);
+    let usage2 = dir2.join("usage.json");
+    let _ = std::fs::remove_file(&usage2);
+    {
+        let mut g = crate::rate::RateGovernor::persistent(1000, 1000, 0, &usage2);
+        for _ in 0..p.max {
+            g.record("");
+        }
+        let _ = g.verdict("");
+    }
+    let saved = std::fs::read_to_string(&usage2).unwrap_or_default();
+    check_true!("短窗 冷却写入 usage.json", saved.contains("cooldown_until"));
+    let g3 = crate::rate::RateGovernor::persistent(1000, 1000, 0, &usage2);
+    check_true!("短窗 冷却跨运行仍生效", g3.cooldown_remaining() > 0.0);
+    let _ = std::fs::remove_file(&usage2);
+    let _ = std::fs::remove_dir_all(&dir2);
+
+    // 焦点与剪贴板 API 可调用（v3.1 新增的两道前置检查靠它们）
+    check_true!("focus_owner_pid 可调用", w32::focus_owner_pid() != u32::MAX);
+    check_true!("clipboard_seq 可调用", w32::clipboard_seq() != u32::MAX);
+    check!(
+        "hotkey_vk 映射",
+        (w32::hotkey_vk("f12"), w32::hotkey_vk("f10"), w32::hotkey_vk("esc")),
+        (0x7B, 0x79, 0x1B)
+    );
 
     // 窗口 API 可用
     let (title, pid) = w32::get_foreground_window();

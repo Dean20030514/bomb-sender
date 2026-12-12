@@ -1,4 +1,4 @@
-//! 配置：JSON 往返 + 校验。字段与 Python 版 Config 一一对应。
+//! 配置：JSON 往返 + 校验。
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,10 @@ pub struct Config {
     pub max_per_hour: u32,
     pub max_per_day: u32,
     pub max_per_chat_hour: u32,
+    /// 短窗模型：120 秒内最多 6 次写动作，第 7 次进 30–75 秒冷却。
+    pub short_window: bool,
+    /// 节奏档位：natural（默认）/ calm / fast / off，只影响限流形状，不改间隔。
+    pub preset: String,
     pub backoff_on_fail: f64,
     pub window: String,
     pub outside_window: String,
@@ -50,6 +54,8 @@ pub struct Config {
     pub search_hotkey: String,
     pub search_wait: f64,
     pub open_wait: f64,
+    /// 联系人列表路径：面板上填了它就按批量跑，也写回配置（下次打开还记得）。
+    pub batch: String,
 
     // 只对本次运行有意义，不写回配置文件
     #[serde(skip)]
@@ -62,8 +68,6 @@ pub struct Config {
     pub allow_multi: bool,
     #[serde(skip)]
     pub preview: usize,
-    #[serde(skip)]
-    pub batch: String,
     #[serde(skip)]
     pub per_contact: u32,
     #[serde(skip)]
@@ -101,6 +105,8 @@ impl Default for Config {
             max_per_hour: 60,
             max_per_day: 200,
             max_per_chat_hour: 30,
+            short_window: true,
+            preset: "natural".to_string(),
             backoff_on_fail: 30.0,
             window: String::new(),
             outside_window: "skip".to_string(),
@@ -123,7 +129,15 @@ impl Default for Config {
     }
 }
 
+/// 相对路径（`--pool` / `--batch` / 配置 / 日志）的解析基准：程序所在目录。
+///
+/// 环境变量 `BOMB_APP_DIR` 可以覆盖它，给集成测试和便携用法（exe 不在数据目录旁）留口子。
 pub fn app_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BOMB_APP_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -195,6 +209,12 @@ impl Config {
         }
         if !self.target.is_empty() && w32::target_processes(&self.target).is_empty() {
             return Err(format!("无法解析 --target {:?}", self.target));
+        }
+        if crate::rate::profile_of(&self.preset).is_none() {
+            return Err(format!(
+                "--preset 只能是 natural / calm / fast / off（当前 {:?}）",
+                self.preset
+            ));
         }
         if self.jitter > self.delay && self.delay > 0.0 {
             println!("  ! 抖动幅度大于间隔，部分间隔可能被压到 0。");

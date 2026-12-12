@@ -1,6 +1,6 @@
 //! 剪贴板读写与快照/恢复。
 //!
-//! 踩过的坑（与 Python 版一致）：OpenClipboard(NULL) 之后 EmptyClipboard 会把 owner
+//! 踩过的坑：OpenClipboard(NULL) 之后 EmptyClipboard 会把 owner
 //! 置空，按文档这会让随后的 SetClipboardData 直接失败。所以必须给一个真实 HWND。
 
 use super::ffi::*;
@@ -131,8 +131,4 @@ pub fn restore(snap: &Snapshot) -> bool {
         Some(t) => set(t),
         None => false,
     }
-}
-
-pub fn owner_is_us() -> bool {
-    unsafe { GetClipboardOwner() == owner_hwnd() }
 }

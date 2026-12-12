@@ -1,9 +1,13 @@
 //! 最小 Win32 FFI 声明。
 //!
-//! 只声明这个工具真正用到的 20 来个函数，与 Python 版 ctypes 的调用一一对应。
-//! 不引 `windows` crate：版本间签名漂移大，而这里用不到它的封装。
+//! 只声明这个工具真正用到的 Win32 函数，不引 `windows` crate：
+//! 版本间签名漂移大，而这里用不到它的封装。
 
 #![allow(non_snake_case, non_camel_case_types)]
+// 这是"与 C API 对齐"的声明表：同一批函数里总有几个当前没用上（比如
+// GetClipboardOwner 只在排查剪贴板归属时才需要）。逐个删掉会让下次
+// 要用的声明散落回业务代码里，所以这里整体允许未使用。
+#![allow(dead_code)]
 
 use std::ffi::c_void;
 
@@ -81,6 +85,49 @@ pub const TOKEN_QUERY: u32 = 0x0008;
 pub const TOKEN_INTEGRITY_LEVEL: i32 = 25;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
 
+// ---- 全局热键 / 消息循环 ----
+pub const WM_HOTKEY: u32 = 0x0312;
+pub const WM_QUIT: u32 = 0x0012;
+/// MOD_NOREPEAT：按住不放不重复触发。
+pub const MOD_NOREPEAT: u32 = 0x4000;
+pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MSG {
+    pub hwnd: HWND,
+    pub message: u32,
+    pub wParam: usize,
+    pub lParam: isize,
+    pub time: u32,
+    pub pt: POINT,
+    pub lPrivate: u32,
+}
+
+/// `GetGUIThreadInfo`：`hwndFocus` 才是真正接收键盘的窗口。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GUITHREADINFO {
+    pub cbSize: u32,
+    pub flags: u32,
+    pub hwndActive: HWND,
+    pub hwndFocus: HWND,
+    pub hwndCapture: HWND,
+    pub hwndMenuOwner: HWND,
+    pub hwndMoveSize: HWND,
+    pub hwndCaret: HWND,
+    pub rcCaret: RECT,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     pub fn SendInput(cinputs: u32, pinputs: *const INPUT, cbsize: i32) -> u32;
@@ -98,6 +145,13 @@ unsafe extern "system" {
     pub fn GetWindowThreadProcessId(hwnd: HWND, lpdwprocessid: *mut u32) -> u32;
     pub fn GetCursorPos(lppoint: *mut POINT) -> i32;
     pub fn GetDesktopWindow() -> HWND;
+    pub fn RegisterHotKey(hwnd: HWND, id: i32, fsmodifiers: u32, vk: u32) -> i32;
+    pub fn UnregisterHotKey(hwnd: HWND, id: i32) -> i32;
+    pub fn GetMessageW(lpmsg: *mut MSG, hwnd: HWND, wmsgfiltermin: u32, wmsgfiltermax: u32) -> i32;
+    pub fn PostThreadMessageW(idthread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+    pub fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> i32;
+    pub fn GetGUIThreadInfo(idthread: u32, pgui: *mut GUITHREADINFO) -> i32;
+    pub fn GetClipboardSequenceNumber() -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -123,6 +177,7 @@ unsafe extern "system" {
         lpname: *const u16,
     ) -> HANDLE;
     pub fn GetLastError() -> u32;
+    pub fn GetCurrentThreadId() -> u32;
     pub fn GetModuleHandleW(lpmodulename: *const u16) -> *mut c_void;
 }
 

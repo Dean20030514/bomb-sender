@@ -1,6 +1,6 @@
 [package]
 name = "bomb"
-version = "3.0.0"
+version = "3.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "轰炸 —— Windows 前台窗口自动发送器（Rust 单文件实现）"

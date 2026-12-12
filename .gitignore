@@ -1,18 +1,13 @@
-__pycache__/
-*.pyc
-logs/
-dist/
-.build/
-sender_config.json
-batch_state_*.json
-_parts/
-tests/__pycache__/
-
-# Rust
-rs/target/
-rs/Cargo.lock
-
-# 打包产物不进版本库（D: 上会保留文件，只是不被 git 跟踪）
+# 构建产物不进版本库
 *.exe
-轰炸-目录版/
-tmpdir/
+
+# 运行期文件（放在 exe 同目录）
+logs/
+sender_config.json
+ui_state.json
+batch_state_*.json
+usage.json
+usage.json.tmp
+
+# Rust 构建缓存。Cargo.lock 要进版本库：这是应用不是库，锁定依赖版本是正确做法。
+rs/target/

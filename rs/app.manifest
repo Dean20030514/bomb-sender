@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  两个作用：
+  1. 请求 Common-Controls 6.0.0.0 —— 没有这段，comctl32 退回 v5，
+     按钮/进度条/滚动条就是 Windows 95 外观（规划候选 8 第 1 步的根因）。
+  2. 声明 PerMonitorV2 DPI 感知 —— 面板布局按 96 dpi 手算再乘 dpi/96，
+     有这段才能在 150%/200% 缩放下拿到真实 dpi 而不是被系统位图拉伸。
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity
+      type="win32"
+      name="Bomb.Panel"
+      version="3.3.0.0"
+      processorArchitecture="*"/>
+  <description>轰炸 —— 前台窗口自动发送器</description>
+
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+          type="win32"
+          name="Microsoft.Windows.Common-Controls"
+          version="6.0.0.0"
+          processorArchitecture="*"
+          publicKeyToken="6595b64144ccf1df"
+          language="*"/>
+    </dependentAssembly>
+  </dependency>
+
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <!-- 与目标聊天客户端同级即可：提权反而会被 UIPI 挡住 SendInput -->
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <!--
+        用系统级 DPI 感知（不是 PerMonitorV2）：面板布局是按 96 dpi 手算再乘
+        dpi/96 的，没有 WM_DPICHANGED 重排逻辑；声明 PMv2 会让跨显示器拖动后
+        窗口保持旧像素尺寸。system 感知下首次启动的缩放是对的，跨屏由系统位图缩放。
+      -->
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <!-- Windows 8.1 -->
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+      <!-- Windows 8 -->
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
+      <!-- Windows 7 -->
+      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
+    </application>
+  </compatibility>
+</assembly>

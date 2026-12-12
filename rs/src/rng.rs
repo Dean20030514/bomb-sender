@@ -1,6 +1,6 @@
 //! 可种子化的 PRNG（xorshift64*）。不引第三方 rand，避免 API 漂移。
 //!
-//! seed == 0 表示"每次都不一样"，与 Python 版 `cfg.seed or None` 的语义一致。
+//! 可复现的伪随机：seed == 0 表示"每次都不一样"（配置里 0 是"未指定"）。
 
 pub struct Rng(u64);
 
@@ -38,14 +38,6 @@ impl Rng {
         lo + (self.next_u64() % span) as i64
     }
 
-    /// [lo, hi) 的浮点
-    pub fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
-        if hi <= lo {
-            return lo;
-        }
-        let unit = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
-        lo + unit * (hi - lo)
-    }
 }
 
 fn time_seed() -> u64 {

@@ -1,13 +1,14 @@
-//! 轰炸 v3.0 —— Windows 前台窗口自动发送器（Rust 实现）
+//! 轰炸 v3.3 —— Windows 前台窗口自动发送器
 //!
-//! 与 Python 版 v2.3 行为一致，但不需要 Python 运行时：
-//! 原生单文件 exe，无自解压、冷启动毫秒级。
+//! 原生单文件 exe：无运行时、无自解压、冷启动毫秒级；面板与命令行同一个程序。
 
 mod batch;
 mod cli;
 mod config;
+mod gui;
 mod logx;
 mod plan;
+mod platform;
 mod rate;
 mod rng;
 mod selfcheck;
@@ -25,7 +26,7 @@ use std::io::Write;
 use cli::Cli;
 
 pub const APP_NAME: &str = "轰炸";
-pub const VERSION: &str = "3.0";
+pub const VERSION: &str = "3.4";
 
 fn main() {
     let code = real_main();
@@ -37,6 +38,15 @@ fn real_main() -> i32 {
 
     if cli.self_test {
         return selfcheck::run();
+    }
+
+    // 双击（无参数）或 --gui：开面板。面板模式先把控制台藏掉，
+    // 否则双击会先弹一个黑框，看起来像命令行程序。
+    if cli.gui || std::env::args_os().len() == 1 {
+        gui::hide_console();
+        let cfg = config::load();
+        logx::init(&cfg, cli.verbose);
+        return gui::run(cfg);
     }
 
     // 单实例锁：两份实例同时抢键盘，内容可能打进错误的窗口
@@ -115,11 +125,7 @@ fn real_main() -> i32 {
     println!("\n【准备】请立刻切换到目标聊天窗口，让输入框获得焦点。");
     println!("      执行期间不要动鼠标键盘。");
 
-    let mut governor = rate::RateGovernor::new(
-        cfg.max_per_hour,
-        cfg.max_per_day,
-        cfg.max_per_chat_hour,
-    );
+    let mut governor = rate::for_config(&cfg);
     let mut sender = sender::Sender::new(&cfg, messages, &mut watcher, String::new(), &mut governor);
     if let Err(e) = sender.run(true, None) {
         println!("异常：{e}");

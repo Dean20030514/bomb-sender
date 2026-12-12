@@ -94,6 +94,11 @@ pub fn target_processes(spec: &str) -> HashSet<String> {
     out
 }
 
+/// 前台进程是否在白名单里。空集合视为"不约束"。
+///
+/// 发送主路径用的是 `Sender::check_windows`（它还要顺带做标题/焦点校验），
+/// 这个函数只被自测用，保留作最小语义的单点验证。
+#[allow(dead_code)]
 pub fn foreground_matches(processes: &HashSet<String>) -> bool {
     if processes.is_empty() {
         return true;
@@ -157,6 +162,43 @@ pub fn title_excluded(title: &str, patterns: &[String]) -> bool {
         }
     }
     false
+}
+
+/// 键盘实际去向：前台线程的焦点窗口属于哪个进程。
+///
+/// `SendInput` 投给"焦点窗口"，不是"前台窗口"。焦点跑到别的进程（弹出的工具窗、
+/// 截图器、IME 宿主）时，内容会打进那个窗口而不是聊天框——这是标题校验看不见的失败。
+/// 返回 0 表示拿不到（权限/时序问题），调用方按"无法确认"处理。
+pub fn focus_owner_pid() -> u32 {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return 0;
+        }
+        let mut fg_pid = 0u32;
+        let tid = GetWindowThreadProcessId(hwnd, &mut fg_pid);
+        if tid == 0 {
+            return 0;
+        }
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(tid, &mut info) == 0 {
+            return 0;
+        }
+        if info.hwndFocus.is_null() {
+            // 没有焦点窗口时，键盘事件归前台窗口自己。
+            return fg_pid;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(info.hwndFocus, &mut pid);
+        pid
+    }
+}
+
+/// 剪贴板版本号：任何一次内容替换都会让它 +1。
+/// 用来发现"我们写完之后、粘贴之前，内容被别的程序改掉了"。
+pub fn clipboard_seq() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 /// 微信/QQ 主窗口标题里不含会话名，在这种窗口上发等于盲发。
