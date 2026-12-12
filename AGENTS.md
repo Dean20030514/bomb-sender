@@ -2,7 +2,7 @@
 
 Windows 单文件键盘自动发送器。给本人设备上的自动化研究、以及经对方同意的通信测试用。
 
-**只有一份实现**：Rust（`rs/src/`，crate `bomb`），产物 `轰炸.exe` 约 1.62 MB，
+**只有一份实现**：Rust（`rs/src/`，crate `bomb`），产物 `轰炸.exe` 约 1.72 MB，
 无运行时、无第三方依赖、面板与命令行同一个 exe。
 
 > 历史：v2.1–v3.1 期间有一个 Python 单文件参考实现（`轰炸.py`）作为行为基准，
@@ -20,6 +20,7 @@ cd rs; cargo build --release -j 4
 .\轰炸.exe --gui                               # 开面板（不带参数双击也会开）
 .\轰炸.exe --self-test                         # 46 项，不碰键鼠
 pwsh -File tools\make-icon.ps1                # 重建 rs\app.ico
+pwsh -File tools\package-release.ps1          # 打包 dist\bomb-v3.4.0-win64.zip + SHA256SUMS.txt
 ```
 
 跑真实发送前先 `--dry-run --preview` 看渲染出来的到底是什么。
@@ -102,6 +103,12 @@ cd rs; $env:BOMB_GOLDEN_BLESS="1"; cargo test --test golden; Remove-Item Env:BOM
 - **日志文件首次写入才创建**，启动时清 7 天前的 `send_*.log`：空跑不再留空文件。
 - **`gui/` 拆成 `mod.rs`（状态/事件）+ `layout.rs`（控件与布局）+ `theme.rs` +
   `tray.rs` + `uistate.rs`**。子模块用 `use super::*` 拿父模块私有项。
+- **静态链接 CRT**（`rs/.cargo/config.toml` 的 `+crt-static`）：发布 exe 不再依赖
+  `VCRUNTIME140.dll`。验证办法是搜 PE 里有没有这个字符串，不是看本机能不能跑。
+- **VERSIONINFO 由 `tools/embed-res.ps1` 现算**（`-Version` 从 `rs/Cargo.toml` 读）：
+  `0xFEEF04BD` 在 PowerShell 里是负的 int32，要用 `[uint32]::Parse(..., HexNumber)`。
+- **单实例锁在 GUI 分支之前**：面板双开会让两份实例抢键盘、`usage.json` 后写覆盖前写。
+  抢不到锁时面板模式会叫醒已有窗口，而不是静默退出。
 
 ## 人类裁决
 
@@ -133,12 +140,16 @@ cd rs; $env:BOMB_GOLDEN_BLESS="1"; cargo test --test golden; Remove-Item Env:BOM
   只是不再占 `-h` 屏幕；主口径是 `--preset` 与 `--max-*`。
 - **2026-12-12：发送核心抽 `Platform` trait**，测试注入假后端，
   补回 v3.2 丢掉的 `send_one` 分支用例（现 41 个单元测试）。
+- **2026-12-12：发布工程补齐**：许可证选 **MIT**；静态链接 CRT（不要求 VC++ 运行库）；
+  exe 嵌 VERSIONINFO；单实例锁覆盖面板；发布包用 ASCII 文件名
+  `bomb-v3.4.0-win64.zip` + `SHA256SUMS.txt`，zip 内保留中文目录名。
 
 ## 按需阅读
 
 - `docs/规划.md` —— 目标、已完成项、后续候选与验收标准。动手前先看这里对齐本轮任务。
 - `docs/风控调研.md` —— 微信/QQ 风控的公开证据分级，默认值的来源。
 - `docs/技术调研.md` —— Windows 输入注入/UIPI/剪贴板/面板/打包的结论与出处。
+- `README.md` / `CHANGELOG.md` / `LICENSE` —— 对外发布用；改版本号时三处一起对。
 
 ## 安全边界
 

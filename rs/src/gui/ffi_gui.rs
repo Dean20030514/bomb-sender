@@ -411,6 +411,7 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     pub fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
+    pub fn FindWindowW(class: *const u16, name: *const u16) -> HWND;
     pub fn CreateWindowExW(
         dwexstyle: u32,
         lpclassname: *const u16,

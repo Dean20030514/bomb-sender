@@ -10,7 +10,8 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [string]$Manifest,
-    [string]$Icon
+    [string]$Icon,
+    [string]$Version
 )
 $ErrorActionPreference = 'Stop'
 
@@ -33,9 +34,107 @@ public static class ResUpd {
 }
 '@
 
+# ---- VS_VERSIONINFO 生成（RT_VERSION） ----
+# 结构见 MSDN "VS_VERSIONINFO"：每个节点 WORD 对齐、长度含自身头部，
+# 字符串节点的 wValueLength 以 WCHAR 计（含结尾 0）。
+function Write-Align([IO.MemoryStream]$ms) {
+    while (($ms.Length % 4) -ne 0) { $ms.WriteByte(0) }
+}
+
+function Write-Utf16Z([IO.BinaryWriter]$bw, [string]$text) {
+    foreach ($ch in $text.ToCharArray()) { $bw.Write([uint16][int][char]$ch) }
+    $bw.Write([uint16]0)
+}
+
+function New-VsNode {
+    param(
+        [string]$Key,
+        [uint16]$ValueLength,
+        [uint16]$Type,
+        [byte[]]$Value,
+        [System.Collections.Generic.List[byte[]]]$Children
+    )
+    $ms = New-Object IO.MemoryStream
+    $bw = New-Object IO.BinaryWriter($ms)
+    $bw.Write([uint16]0)
+    $bw.Write($ValueLength)
+    $bw.Write($Type)
+    Write-Utf16Z $bw $Key
+    Write-Align $ms
+    if ($null -ne $Value -and $Value.Length -gt 0) { $bw.Write($Value) }
+    Write-Align $ms
+    if ($null -ne $Children) {
+        foreach ($c in $Children) {
+            $bw.Write($c)
+            Write-Align $ms
+        }
+    }
+    $len = [uint16]$ms.Length
+    $bw.Seek(0, [IO.SeekOrigin]::Begin) | Out-Null
+    $bw.Write($len)
+    $bw.Flush()
+    $bytes = $ms.ToArray()
+    $bw.Dispose()
+    $ms.Dispose()
+    Write-Output -NoEnumerate $bytes
+}
+
+function New-VsString([string]$Key, [string]$Value) {
+    $raw = [Text.Encoding]::Unicode.GetBytes($Value + [char]0)
+    New-VsNode -Key $Key -ValueLength ([uint16]($Value.Length + 1)) -Type 1 -Value $raw -Children $null
+}
+
+function New-VersionBlob([string]$VersionText) {
+    $parts = @($VersionText.Split('.') + @('0', '0', '0', '0'))[0..3]
+    $n = @()
+    foreach ($x in $parts) { $n += [uint32]$x }
+    $msVer = [uint32](($n[0] -shl 16) -bor $n[1])
+    $lsVer = [uint32](($n[2] -shl 16) -bor $n[3])
+
+    $ffi = New-Object IO.MemoryStream
+    $fw = New-Object IO.BinaryWriter($ffi)
+    $sig = [uint32]::Parse('FEEF04BD', [Globalization.NumberStyles]::HexNumber)
+    foreach ($d in @(
+            $sig, [uint32]0x00010000,
+            [uint32]$msVer, [uint32]$lsVer, [uint32]$msVer, [uint32]$lsVer,
+            [uint32]0x0000003F, [uint32]0, [uint32]0x00040004,
+            [uint32]1, [uint32]0, [uint32]0, [uint32]0)) { $fw.Write($d) }
+    $ffiBytes = $ffi.ToArray()
+    $fw.Dispose(); $ffi.Dispose()
+
+    $strings = New-Object 'System.Collections.Generic.List[byte[]]'
+    $strings.Add((New-VsString 'CompanyName' 'YG'))
+    $strings.Add((New-VsString 'FileDescription' '轰炸 —— 前台窗口自动发送器'))
+    $strings.Add((New-VsString 'FileVersion' $VersionText))
+    $strings.Add((New-VsString 'InternalName' 'bomb'))
+    $strings.Add((New-VsString 'LegalCopyright' 'Copyright (c) 2026 YG'))
+    $strings.Add((New-VsString 'OriginalFilename' '轰炸.exe'))
+    $strings.Add((New-VsString 'ProductName' '轰炸'))
+    $strings.Add((New-VsString 'ProductVersion' $VersionText))
+    $table = New-VsNode -Key '040904B0' -ValueLength 0 -Type 1 -Value $null -Children $strings
+    $sfiKids = New-Object 'System.Collections.Generic.List[byte[]]'
+    $sfiKids.Add($table)
+    $sfi = New-VsNode -Key 'StringFileInfo' -ValueLength 0 -Type 1 -Value $null -Children $sfiKids
+
+    $tm = New-Object IO.MemoryStream
+    $tw = New-Object IO.BinaryWriter($tm)
+    $tw.Write([uint32]0x0409); $tw.Write([uint32]0x04B0)
+    $tb = $tm.ToArray(); $tw.Dispose(); $tm.Dispose()
+    $var = New-VsNode -Key 'Translation' -ValueLength 4 -Type 0 -Value $tb -Children $null
+    $vfiKids = New-Object 'System.Collections.Generic.List[byte[]]'
+    $vfiKids.Add($var)
+    $vfi = New-VsNode -Key 'VarFileInfo' -ValueLength 0 -Type 1 -Value $null -Children $vfiKids
+
+    $top = New-Object 'System.Collections.Generic.List[byte[]]'
+    $top.Add($sfi)
+    $top.Add($vfi)
+    New-VsNode -Key 'VS_VERSION_INFO' -ValueLength 52 -Type 0 -Value $ffiBytes -Children $top
+}
+
 # 资源类型（PowerShell 没有 const 声明，用只读变量；类型直接用 IntPtr）
 $RT_ICON = [IntPtr]3
 $RT_GROUP_ICON = [IntPtr]14
+$RT_VERSION = [IntPtr]16
 $RT_MANIFEST = [IntPtr]24
 $lang = [uint16]1033
 
@@ -89,6 +188,14 @@ try {
             throw ("写 RT_GROUP_ICON 失败，Win32 错误 {0}" -f [Runtime.InteropServices.Marshal]::GetLastWin32Error())
         }
         Write-Host ("  · 图标 {0} 帧（group {1} 字节）" -f $count, $gb.Length)
+    }
+
+    if ($Version) {
+        $vi = New-VersionBlob $Version
+        if (-not [ResUpd]::UpdateResource($h, $RT_VERSION, [IntPtr]1, $lang, $vi, [uint32]$vi.Length)) {
+            throw ("写 RT_VERSION 失败，Win32 错误 {0}" -f [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+        Write-Host ("  · 版本信息 {0}" -f $Version)
     }
 } catch {
     $ok = $false

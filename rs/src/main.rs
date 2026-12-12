@@ -40,27 +40,43 @@ fn real_main() -> i32 {
         return selfcheck::run();
     }
 
-    // 双击（无参数）或 --gui：开面板。面板模式先把控制台藏掉，
-    // 否则双击会先弹一个黑框，看起来像命令行程序。
-    if cli.gui || std::env::args_os().len() == 1 {
+    // 双击（无参数）或 --gui：开面板。
+    let gui_mode = cli.gui || std::env::args_os().len() == 1;
+    if gui_mode {
         gui::hide_console();
-        let cfg = config::load();
-        logx::init(&cfg, cli.verbose);
-        return gui::run(cfg);
     }
 
-    // 单实例锁：两份实例同时抢键盘，内容可能打进错误的窗口
+    // 单实例锁：面板与命令行共用一把。两份实例同时抢键盘，内容可能打进错误的窗口；
+    // 面板双开还会让 usage.json 后写覆盖前写，跨运行计数丢失。
     let _lock = if cli.allow_multi {
         None
     } else {
         let inst = w32::single::SingleInstance::acquire("bomb_sender_v30");
         if !inst.acquired() {
-            println!("已经有一个实例在运行。同时跑两个会互相抢键盘，内容可能打到错误的窗口。");
-            println!("确认要并行，加 --allow-multi。");
+            if gui_mode {
+                // 已经在跑：把那个面板叫到前台；找不到再弹提示
+                if !gui::focus_existing() {
+                    gui::warn_already_running();
+                }
+            } else {
+                println!("已经有一个实例在运行。同时跑两个会互相抢键盘，内容可能打到错误的窗口。");
+                println!("确认要并行，加 --allow-multi。");
+            }
             return 3;
         }
         Some(inst)
     };
+
+    // 面板模式：控制台已在上面藏掉。
+    if gui_mode {
+        let mut cfg = config::load();
+        // `--gui` 后面带的参数也生效（例如 --gui -c "草稿" -n 5 用来预填面板）
+        if cli.gui {
+            cli.apply(&mut cfg);
+        }
+        logx::init(&cfg, cli.verbose);
+        return gui::run(cfg);
+    }
 
     let mut cfg = config::load();
     cli.apply(&mut cfg);

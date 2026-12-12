@@ -23,11 +23,15 @@ try {
 $built = Join-Path $root 'rs\target\release\bomb.exe'
 if (-not (Test-Path $built)) { throw "没有产出 $built" }
 
-Write-Host '--- 嵌入 manifest 与图标 ---'
+Write-Host '--- 嵌入 manifest、图标与版本信息 ---'
+$verLine = Select-String -Path (Join-Path $root 'rs\Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+if (-not $verLine) { throw '读不到 rs\Cargo.toml 的 version' }
+$ver = $verLine.Matches[0].Groups[1].Value
 & (Join-Path $root 'tools\embed-res.ps1') `
     -Exe $built `
     -Manifest (Join-Path $root 'rs\app.manifest') `
-    -Icon (Join-Path $root 'rs\app.ico')
+    -Icon (Join-Path $root 'rs\app.ico') `
+    -Version $ver
 
 $final = Join-Path $root '轰炸.exe'
 Copy-Item $built $final -Force

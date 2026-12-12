@@ -11,3 +11,6 @@ usage.json.tmp
 
 # Rust 构建缓存。Cargo.lock 要进版本库：这是应用不是库，锁定依赖版本是正确做法。
 rs/target/
+
+# 发布包（用 tools/package-release.ps1 生成，不进版本库）
+dist/

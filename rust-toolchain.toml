@@ -1,0 +1,5 @@
+# 固定工具链：发布产物必须能用同一个编译器复现
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

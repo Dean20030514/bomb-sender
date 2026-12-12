@@ -1,0 +1,4 @@
+# 静态链接 CRT：目标机器不需要 VC++ 运行库。
+# 只对发布目标生效，debug 构建也走同一套，避免"本机能跑、别人机器起不来"。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

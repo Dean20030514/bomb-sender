@@ -6,7 +6,7 @@ rust-version = "1.85"
 description = "轰炸 —— Windows 前台窗口自动发送器（Rust 单文件实现）"
 
 [dependencies]
-chrono = "0.4.45"
+chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -282,6 +282,10 @@ fn show_panel() {
     if hwnd.is_null() {
         return;
     }
+    reveal(hwnd);
+}
+
+fn reveal(hwnd: HWND) {
     unsafe {
         if g::IsIconic(hwnd) != 0 {
             g::ShowWindow(hwnd, g::SW_RESTORE);
@@ -289,6 +293,33 @@ fn show_panel() {
             g::ShowWindow(hwnd, g::SW_SHOW);
         }
         g::SetForegroundWindow(hwnd);
+    }
+}
+
+/// 第二次启动时把已有面板叫到前台；没有面板就返回 false。
+pub fn focus_existing() -> bool {
+    let cls = crate::w32::ffi::wide("BombPanelV3");
+    let hwnd = unsafe { g::FindWindowW(cls.as_ptr(), std::ptr::null()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    reveal(hwnd);
+    true
+}
+
+/// 找不到窗口时的兜底提示（不弹控制台）。
+pub fn warn_already_running() {
+    let text = crate::w32::ffi::wide(
+        "轰炸已经在运行（可能在托盘里）。\n请在任务栏或托盘里找到它。",
+    );
+    let cap = crate::w32::ffi::wide(crate::APP_NAME);
+    unsafe {
+        g::MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            cap.as_ptr(),
+            0x0000_0040, // MB_ICONINFORMATION
+        );
     }
 }
 
